@@ -147,6 +147,10 @@ data class EchoMuseUiState(
     val sessionLimitSec: Int = 300,
     val callEndsAtElapsedMs: Long = 0L,
     val pinnedNotice: String = "",
+    /** Muse の残り利用枠（VM が書き出す usage.txt）。まだ読めていなければ null。 */
+    val usage: jp.nuits.echomuse.protocol.MuseUsage? = null,
+    /** [usage] を読んだときのペアリング。別アカウントの値を出さないために持つ。 */
+    val usageOwnerKey: String = "",
     val nightDimEnabled: Boolean = false,
     val kioskEnabled: Boolean = true,
     val wakeDiagLogEnabled: Boolean = true,
@@ -268,6 +272,7 @@ object EchoMuseRuntime {
     private const val PENDING_END_CALL_TTL_MS = 10 * 60_000L
     private const val AVATAR_SYNC_INTERVAL_MS = 10_000L
     private const val CALL_AVATAR_SYNC_INTERVAL_MS = 2_000L
+    private const val USAGE_REFRESH_INTERVAL_MS = 60_000L
 
     private val prewarmLock = Any()
     @Volatile
@@ -281,6 +286,7 @@ object EchoMuseRuntime {
     private var currentVideoCall: RealtimeVideoCall? = null
     private var avatarSyncJob: Job? = null
     private var avatarSyncLoopJob: Job? = null
+    private var usageLoopJob: Job? = null
     private val h264Decoder = AndroidH264SurfaceDecoder(
         onFirstFrameRendered = { w, h ->
             Log.i(TAG, "First live H.264 character frame rendered (${w}x${h})")
@@ -1745,6 +1751,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ensureLinkLoop()
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
+        ensureUsageLoop()
         ensureDiagWatch()
         ensureBoardLoop()
         if (_state.value.hasMicPermission) {
@@ -2065,6 +2072,38 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
         }
         updateRegionOptions(prefOptions, areaOptions, cityOptions)
+    }
+
+    // Muse の残り利用枠。接続できたらすぐ 1 回読み、接続中は 1 分ごとに読み直す
+    // （VM 側の書き出しは 15 分ごと）。切断中は何もしない。
+    private fun ensureUsageLoop() {
+        if (usageLoopJob?.isActive == true) return
+        usageLoopJob = scope.launch {
+            state.map { it.isPaired && it.linkConnected }.distinctUntilChanged().collectLatest { connected ->
+                if (!connected) return@collectLatest
+                var lastDetail = ""
+                while (isActive) {
+                    val link = activeControlLink.get()
+                    if (link != null && link.session.isReadyAndOpen) {
+                        val result = jp.nuits.echomuse.protocol.MuseUsageReader.fetch(link.session)
+                        val usage = result.usage
+                        if (usage != null && store?.pairingMatchesOwner(link.ownerKey) == true) {
+                            _state.update {
+                                if (it.usage == usage && it.usageOwnerKey == link.ownerKey) it
+                                else it.copy(usage = usage, usageOwnerKey = link.ownerKey)
+                            }
+                        }
+                        val detail = usage?.let { "remaining=${it.remainingPercent}% updatedAt=${it.updatedAt}" }
+                            ?: result.detail
+                        if (detail != lastDetail) {
+                            lastDetail = detail
+                            diagLog("Diag: Usage $detail")
+                        }
+                    }
+                    delay(USAGE_REFRESH_INTERVAL_MS)
+                }
+            }
+        }
     }
 
     private fun ensureAvatarSyncLoop() {
@@ -2390,10 +2429,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                 val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
                 val (vms, status) = MuseApi.fetchVmsWithStatus(pairing.accessToken, apiRoot)
+                diagLog("Diag: Link fetchVms status=$status vms=${vms.size}")
                 if (!isActive || !st.pairingMatchesOwner(ownerKey)) continue
                 if (authGate.onFetchStatus(ownerKey, status)) {
                     val rotResult = rotateDeviceTokenWithStatus(pairing)
                     val waitMs = authGate.delayAfterRefreshMs(ownerKey, rotResult.first, rotResult.second)
+                    diagLog("Diag: Link auth refresh rotated=${rotResult.first} status=${rotResult.second} waitMs=$waitMs")
                     if (isActive && waitMs > 0L && st.pairingMatchesOwner(ownerKey)) {
                         _state.update {
                             it.copy(
@@ -2414,6 +2455,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val chosen = MuseApi.selectVm(vms, pairing.preferredVmId)
                 val vmId = chosen?.let { MuseApi.vmSessionId(it) } ?: ""
                 if (chosen == null || vmId.isEmpty()) {
+                    diagLog("Diag: Link no usable VM (vms=${vms.size}) backoffMs=$backoffMs")
                     if (st.pairingMatchesOwner(ownerKey)) {
                         _state.update { it.copy(linkConnected = false, linkStatusText = "VM取得待機中") }
                     }
@@ -2434,6 +2476,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     device = buildDeviceDescription(pairing.nodeId),
                     registerDevice = true,
                     ownerGuard = { st.pairingMatchesOwner(ownerKey) },
+                    onDiag = { diagLog("Diag: Link $it") },
                     onRegistered = { resolvedMuseName ->
                         handleControlRegistered(
                             ownerKey = ownerKey,
@@ -2456,6 +2499,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 )
 
                 val outcome = runControlSession(ownerKey, session, stopDef)
+                diagLog(
+                    "Diag: Link session end outcome=$outcome " +
+                        "livedMs=${SystemClock.elapsedRealtime() - sessionStartMs} detail=${session.endDetail}",
+                )
                 if (!isActive) break
                 if (!st.pairingMatchesOwner(ownerKey)) continue
 
@@ -2468,7 +2515,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     LinkOutcome.UNREACHABLE -> {
                         wakeGate.request(ownerKey, vmId) {
                             val current = st.loadPairing()?.takeIf { it.ownerKey() == ownerKey } ?: return@request null
-                            MuseApi.wakeVm(current.accessToken, vmId, ServerHosts.apiRoot(current.apiUrlV2))
+                            MuseApi.wakeVm(current.accessToken, vmId, ServerHosts.apiRoot(current.apiUrlV2)).also {
+                                diagLog("Diag: Link wakeVm status=${it.status} retryAfterS=${it.retryAfterSeconds} body=${it.errorBody}")
+                            }
                         }
                         delay(5000L)
                     }

@@ -53,6 +53,8 @@ data class MuseVmEntry(
 data class WakeVmAnswer(
     val status: Int?,
     val retryAfterSeconds: Double? = null,
+    /** 診断用: 失敗応答の本文の先頭（成功時は null）。 */
+    val errorBody: String? = null,
 )
 
 data class TokenRefreshAnswer(
@@ -333,7 +335,16 @@ object MuseApi {
             } else {
                 null
             }
-            return WakeVmAnswer(r.code, retry)
+            val errorBody = if (r.isSuccessful) {
+                null
+            } else {
+                try {
+                    r.peekBody(512).string().replace(Regex("\\s+"), " ").take(300)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            return WakeVmAnswer(r.code, retry, errorBody)
         }
     }
 
@@ -600,6 +611,8 @@ class LinkSession(
     private val httpClient: OkHttpClient = MuseApi.httpClient,
     private val handshakeTimeoutMs: Long = 20_000L,
     private val noiseUrlOverride: String? = null,
+    /** 診断用の通知。トークン類や値そのものは渡さない。 */
+    private val onDiag: (String) -> Unit = {},
 ) {
     companion object {
         private val nextSessionSeq = java.util.concurrent.atomic.AtomicLong(0L)
@@ -627,6 +640,23 @@ class LinkSession(
 
     @Volatile
     private var transportActive: Boolean = false
+
+    /** 診断用: セッションが終了した段階と理由。トークン類は含めない。 */
+    @Volatile
+    var endDetail: String = ""
+        private set
+
+    @Volatile
+    private var wsCloseDetail: String = ""
+
+    @Volatile
+    private var registerDetail: String = ""
+
+    private fun describeEnd(stage: String): String =
+        listOf(stage, registerDetail, wsCloseDetail).filter { it.isNotEmpty() }.joinToString(" | ")
+
+    private fun describeError(t: Throwable): String =
+        "${t.javaClass.simpleName}: ${(t.message ?: "").take(160)}"
 
     val isReadyAndOpen: Boolean
         get() = transportActive && transportReady.isCompleted && !transportReady.isCancelled && isOwned()
@@ -700,6 +730,7 @@ class LinkSession(
                             }
 
                             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                                if (ws === webSocket) wsCloseDetail = "ws_close code=$code reason=${reason.take(80)}"
                                 webSocket.close(code, null)
                                 if (ws === webSocket) wsEvents.close()
                             }
@@ -711,6 +742,7 @@ class LinkSession(
                             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                                 val code = response?.code
                                 val location = response?.header("Location")
+                                wsCloseDetail = "ws_failure http=$code ${describeError(t)}"
                                 if (!attempt.isCompleted) {
                                     if (code != null) attempt.complete(code to location)
                                     else attempt.completeExceptionally(t)
@@ -745,12 +777,15 @@ class LinkSession(
                 }
             } catch (_: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
+                endDetail = describeEnd("ws_connect_timeout")
                 return LinkOutcome.CLOSED
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                endDetail = describeEnd("ws_connect_error ${describeError(e)}")
                 return LinkOutcome.CLOSED
             }
+            endDetail = describeEnd("ws_upgrade http=$httpCode")
             if (httpCode == 401) return LinkOutcome.AUTH_REJECTED
             if (httpCode == 403) return LinkOutcome.FORBIDDEN
             if (httpCode in intArrayOf(502, 503, 504)) return LinkOutcome.UNREACHABLE
@@ -761,12 +796,17 @@ class LinkSession(
             val initiator = NoiseXX.Initiator()
             initiator.initialize()
             val msg1 = initiator.writeMessage1()
-            if (!activeSocket.send(msg1.toByteString())) return LinkOutcome.CLOSED
+            endDetail = describeEnd("noise_handshake")
+            if (!activeSocket.send(msg1.toByteString())) {
+                endDetail = describeEnd("noise_msg1_send_failed")
+                return LinkOutcome.CLOSED
+            }
 
             val msg2Obj = try {
                 withTimeout(handshakeTimeoutMs) { wsEvents.receive() }
             } catch (_: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
+                endDetail = describeEnd("noise_msg2_timeout")
                 return LinkOutcome.CLOSED
             }
             val msg2 = msg2Obj as? ByteArray ?: return LinkOutcome.CLOSED
@@ -774,7 +814,10 @@ class LinkSession(
             if (!isOwned()) return LinkOutcome.CLOSED
 
             val msg3 = initiator.writeMessage3()
-            if (!activeSocket.send(msg3.toByteString())) return LinkOutcome.CLOSED
+            if (!activeSocket.send(msg3.toByteString())) {
+                endDetail = describeEnd("noise_msg3_send_failed")
+                return LinkOutcome.CLOSED
+            }
             val (sendC, recvC) = initiator.split()
             transport = NoiseTransport(sendC, recvC)
 
@@ -788,14 +831,17 @@ class LinkSession(
             val readerJob = scope.launch {
                 try {
                     readLoop()
+                    endDetail = describeEnd("ws_events_closed")
                     val out = if (stopSignal.isCompleted) LinkOutcome.STOPPED else LinkOutcome.CLOSED
                     outcomeDeferred.complete(out)
                 } catch (_: CancellationException) {
                     val out = if (stopSignal.isCompleted) LinkOutcome.STOPPED else LinkOutcome.CLOSED
                     outcomeDeferred.complete(out)
                 } catch (_: UnpairedSignal) {
+                    endDetail = describeEnd("unpaired_signal")
                     outcomeDeferred.complete(LinkOutcome.UNPAIRED)
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    endDetail = describeEnd("read_loop_error ${describeError(t)}")
                     val out = if (stopSignal.isCompleted) LinkOutcome.STOPPED else LinkOutcome.CLOSED
                     outcomeDeferred.complete(out)
                 }
@@ -814,7 +860,8 @@ class LinkSession(
             return finalOutcome
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            endDetail = describeEnd("session_error ${describeError(e)}")
             return LinkOutcome.CLOSED
         } finally {
             transportActive = false
@@ -932,6 +979,11 @@ class LinkSession(
             if (msg.optString("id", "") == registerReqId && method.isEmpty()) {
                 val hasErr = msg.has("error") && !msg.isNull("error")
                 val okField = if (msg.has("ok")) msg.optBoolean("ok", false) else true
+                registerDetail = if (!hasErr && okField) {
+                    "register_ok"
+                } else {
+                    "register_rejected ok=$okField error=${msg.opt("error")?.toString()?.take(200)}"
+                }
                 if (!hasErr && okField && isReadyAndOpen) {
                     onRegistered(museName)
                     scope.launch {
@@ -1003,8 +1055,16 @@ class LinkSession(
                 NoiseHeader("x-app-id", "musegadget"),
             )
             val (status, body) = request("GET", "/api/gadget/me", ByteArray(0), headers, NoiseServiceType.GADGET, 15_000L)
+            if (status !in 200..299) onDiag("/me status=$status")
             if (status in 200..299) {
                 val json = JSONObject(String(body, Charsets.UTF_8))
+                // 診断用: /me が返す項目名だけを記録する（値は出さない）。
+                try {
+                    val top = json.keys().asSequence().toList()
+                    val inner = json.optJSONObject("result")?.keys()?.asSequence()?.toList().orEmpty()
+                    onDiag("/me fields top=$top result=$inner")
+                } catch (_: Exception) {
+                }
                 val name = json.optJSONObject("result")?.optString("muse_name", "")?.trim()
                 if (!name.isNullOrEmpty()) {
                     museName = name

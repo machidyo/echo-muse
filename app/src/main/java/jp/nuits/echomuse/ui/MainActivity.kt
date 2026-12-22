@@ -58,7 +58,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import jp.nuits.echomuse.board.BoardAlertLevel
-import jp.nuits.echomuse.board.BoardDay
 import jp.nuits.echomuse.board.weatherKind
 import jp.nuits.echomuse.protocol.AvatarAssets
 import jp.nuits.echomuse.protocol.GadgetStateStore
@@ -259,37 +258,24 @@ class MainActivity : Activity() {
 
     // Standby views
     private lateinit var micState: TextView
-    private lateinit var talk: TextView
     private lateinit var walk: StandbyMotion
     private lateinit var clockTextView: TextView
     private lateinit var dateTextView: TextView
     private lateinit var pinnedNoticeView: TextView
-    private lateinit var standbyNightBtn: TextView
     private lateinit var standbyPrimaryCard: FrameLayout
     private lateinit var standbyAvatarImage: ImageView
     private lateinit var standbyAvatarVideo: TextureView
     private lateinit var standbyPrimaryTitle: TextView
 
-    // v7 board views (weather / warnings / railway info)
-    private lateinit var standbyPortrait: FrameLayout
-    private lateinit var clockGroup: FrameLayout
-    private lateinit var precipPanel: FrameLayout
-    private lateinit var precipTextView: TextView
-    private lateinit var weeklyPanel: FrameLayout
-    private lateinit var weeklyColumns: List<WeeklyColumn>
+    // Board views (weather / warnings)
+    private lateinit var weatherPanel: FrameLayout
+    private lateinit var weatherTitle: TextView
+    private lateinit var weatherIcon: WeatherIconView
+    private lateinit var weatherTemps: TextView
     private lateinit var infoBand: InfoBandView
     private var bandJob: Job? = null
     private var bandSignature: String? = null
-    private var lastWeeklyKey: String? = null
-    private var lastPrecipText: String? = null
-
-    private class WeeklyColumn(
-        val root: FrameLayout,
-        val date: TextView,
-        val weekday: TextView,
-        val icon: WeatherIconView,
-        val temps: TextView,
-    )
+    private var lastWeatherKey: String? = null
 
     private lateinit var callHeaderText: TextView
     private lateinit var callLiveVideoView: TextureView
@@ -335,7 +321,6 @@ class MainActivity : Activity() {
     private lateinit var kioskSwitch: android.widget.Switch
     private lateinit var diagLogSwitch: android.widget.Switch
     private lateinit var boardSwitch: android.widget.Switch
-    private lateinit var weeklyHeading: TextView
     private lateinit var regionPrefButton: TextView
     private lateinit var regionAreaButton: TextView
     private lateinit var regionCityButton: TextView
@@ -347,7 +332,10 @@ class MainActivity : Activity() {
 
     companion object {
         private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
-        private val DATE_FMT = DateTimeFormatter.ofPattern("M月d日　EEEE", Locale.JAPANESE)
+        private val DATE_FMT = DateTimeFormatter.ofPattern("M月d日（E）", Locale.JAPANESE)
+
+        // この時刻より前は今日、以降は明日の天気を表示する。
+        private const val WEATHER_SWITCH_HOUR = 17
         private const val REQ_PERMISSIONS = 2001
     }
 
@@ -569,63 +557,62 @@ class MainActivity : Activity() {
         place(shade, 240, 0, 720, 480)
         val panel = FrameLayout(context).apply { clipChildren = false }
         addView(panel, MATCH_PARENT, MATCH_PARENT)
-        val brand = LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(label("Echo Muse", 24, true).apply { icon(R.drawable.ic_wave, 34, mint) })
-            micState = label("", 17, true).apply {
-                setPadding(12, 0, 0, 0)
-                setOnClickListener { EchoMuseRuntime.toggleSoftwareMicMuted() }
-            }
-            addView(micState)
+        // マイクOFFのときだけ出す表示。タップでソフトウェアミュートを切り替える。
+        micState = label("", 17, true).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setTextColor(0xFFFF949A.toInt())
+            icon(R.drawable.ic_muted, 25, 0xFFFF949A.toInt())
+            visibility = View.GONE
+            setOnClickListener { EchoMuseRuntime.toggleSoftwareMicMuted() }
         }
-        panel.place(brand, 40, 28, 310, 54)
-        standbyNightBtn = roundButton(R.drawable.ic_moon, "夜間モード") { EchoMuseRuntime.toggleNightDim() }
-        panel.place(standbyNightBtn, 356, 28, 54, 54)
+        panel.place(micState, 64, 14, 370, 44)
         val gear = roundButton(R.drawable.ic_gear, "設定") {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }
-        panel.place(gear, 424, 28, 54, 54)
+        // 設定ボタンは右上に固定。左右入れ替えでも動かさない。
+        panel.place(gear, 890, 14, 54, 54)
         val clock = FrameLayout(context).apply {
             clipChildren = false
-            clockTextView = label("", 118).apply {
+            clockTextView = label("", 200).apply {
                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
                 letterSpacing = -0.04f
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                maxLines = 1
             }
-            place(clockTextView, 0, 0, 420, 140)
-            dateTextView = label("", 26).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-            place(dateTextView, 9, 130, 410, 40)
-            pinnedNoticeView = label("", 17).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-            place(pinnedNoticeView, 9, 172, 426, 36)
-            // v7: "next 2 hours" precipitation panel, between the clock
-            // block and the talk button. A child of the clock group so it
-            // follows the burn-in walk swap.
-            precipPanel = FrameLayout(context).apply {
+            // 時刻・日付・天気パネルは同じ幅の枠に置き、時刻と日付は中央で揃える。
+            place(clockTextView, 0, 0, 480, 238)
+            dateTextView = label("", 28)
+            place(dateTextView, 0, 215, 480, 40)
+            // 今日（17時以降は明日）の天気パネル。時計グループの子なので、
+            // 焼き付き防止の左右入れ替えにも追従する。
+            weatherPanel = FrameLayout(context).apply {
                 background = roundedBg(0x730A1536, 16f)
                 visibility = View.GONE
-                addView(label("これから2時間", 15, true).apply {
+                weatherTitle = label("", 16, true).apply {
                     setTextColor(0xFF7DE8D4.toInt())
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                }, FrameLayout.LayoutParams(398, 20).apply { leftMargin = 16; topMargin = 7 })
-                precipTextView = label("", 22).apply {
+                }
+                place(weatherTitle, 16, 9, 380, 22)
+                weatherIcon = WeatherIconView(context)
+                place(weatherIcon, 16, 38, 56, 56)
+                weatherTemps = label("", 27).apply {
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 }
-                addView(precipTextView, FrameLayout.LayoutParams(398, 32).apply { leftMargin = 16; topMargin = 27 })
+                place(weatherTemps, 90, 38, 310, 56)
             }
-            place(precipPanel, 5, 214, 430, 64)
+            place(weatherPanel, 40, 289, 400, 104)
         }
-        clockGroup = clock
-        panel.place(clock, 35, 88, 440, 208)
-        clock.pivotY = 82f
-        clock.pivotX = 172f
+        // 横の余白は 左:中央:右 = 3:2:3（時刻の文字幅 約438 + キャラ 340 の残り 182 を 68/46/68）。
+        // 時刻の枠は文字より左右 21 ほど広く取り、折り返さないようにしている。
+        panel.place(clock, 47, 39, 480, 393)
+        clock.pivotY = 197f
+        clock.pivotX = 240f
         val portrait = FrameLayout(context).apply {
             clipChildren = false
             background = roundedBg(0x17FFFFFF, 170f)
         }
-        standbyPortrait = portrait
-        panel.place(portrait, 586, 24, 340, 340)
+        panel.place(portrait, 552, 52, 340, 340)
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 162f) }
         portrait.place(rim, 8, 8, 324, 324)
         standbyPrimaryCard = object : FrameLayout(context) {
@@ -645,44 +632,16 @@ class MainActivity : Activity() {
         standbyPrimaryCard.place(standbyAvatarImage, 14, 29, 290, 290)
         standbyAvatarVideo = avatarVideo()
         standbyPrimaryCard.place(standbyAvatarVideo, 14, 29, 290, 290)
-        // Weekly forecast panel under the (smaller) avatar. A child
-        // of the portrait group so it follows the burn-in walk swap.
-        // The heading names the selected region's area and temperature
-        // point; it is set from the state in renderBoard.
-        weeklyPanel = FrameLayout(context).apply {
-            background = roundedBg(0x730A1536, 16f)
-            visibility = View.GONE
-            weeklyHeading = label("", 13).apply {
-                setTextColor(0xFFB4C1DF.toInt())
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            }
-            addView(weeklyHeading, FrameLayout.LayoutParams(400, 18).apply { leftMargin = 12; topMargin = 2 })
-        }
-        weeklyColumns = (0 until 7).map { i ->
-            val col = FrameLayout(context)
-            val dateTv = label("", 15, true)
-            col.place(dateTv, 0, 0, 60, 18)
-            val weekdayTv = label("", 13)
-            col.place(weekdayTv, 0, 17, 60, 16)
-            val iconView = WeatherIconView(context)
-            col.place(iconView, 17, 34, 26, 26)
-            val tempsTv = label("", 14)
-            col.place(tempsTv, 0, 62, 60, 18)
-            weeklyPanel.place(col, 2 + i * 60, 22, 60, 84)
-            WeeklyColumn(col, dateTv, weekdayTv, iconView, tempsTv)
-        }
-        portrait.place(weeklyPanel, -66, 352, 424, 108)
         standbyPrimaryTitle = label("", 23, true).apply {
             setTextColor(ink)
             setPadding(44, 0, 44, 0)
         }
         standbyPrimaryCard.addView(standbyPrimaryTitle, MATCH_PARENT, MATCH_PARENT)
-        talk = label("", 25, true).apply {
-            setTextColor(ink)
-            setOnClickListener { standbyPrimaryCard.performClick() }
-        }
-        panel.place(talk, 40, 372, 438, 74)
-        walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
+        // 状態表示（「Muse 再接続中...」など）はキャラの下。キャラのグループの子なので
+        // 左右入れ替えにも追従する。
+        pinnedNoticeView = label("", 18)
+        portrait.place(pinnedNoticeView, -40, 346, 420, 32)
+        walk = StandbyMotion(panel, lake, shade, portrait, clock, listOf(micState))
         // Bottom info band (weather advisories/warnings marquee),
         // fixed outside the moving panel. Hidden unless there is info.
         infoBand = InfoBandView(context)
@@ -1024,10 +983,34 @@ class MainActivity : Activity() {
         val timeText = TIME_FMT.format(now)
         val dateText = DATE_FMT.format(now)
         if (clockTextView.text.toString() != timeText) {
-            clockTextView.text = timeText
+            // コロンはベースライン基準だと数字より下に寄るので、数字の縦中央まで持ち上げる。
+            val styled = android.text.SpannableString(timeText)
+            val colon = timeText.indexOf(':')
+            if (colon >= 0) {
+                styled.setSpan(CenteredColonSpan(), colon, colon + 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            clockTextView.text = styled
         }
         if (dateTextView.text.toString() != dateText) {
             dateTextView.text = dateText
+        }
+        renderWeather(EchoMuseRuntime.state.value)
+    }
+
+    /** コロンの上下中心を、同じフォントの数字の上下中心に合わせる。 */
+    private class CenteredColonSpan : android.text.style.MetricAffectingSpan() {
+        private val bounds = android.graphics.Rect()
+
+        override fun updateDrawState(tp: android.text.TextPaint) = shift(tp)
+
+        override fun updateMeasureState(tp: android.text.TextPaint) = shift(tp)
+
+        private fun shift(tp: android.text.TextPaint) {
+            tp.getTextBounds("0", 0, 1, bounds)
+            val digitCenter = bounds.exactCenterY()
+            tp.getTextBounds(":", 0, 1, bounds)
+            val colonCenter = bounds.exactCenterY()
+            tp.baselineShift += Math.round(digitCenter - colonCenter)
         }
     }
 
@@ -1130,39 +1113,20 @@ class MainActivity : Activity() {
         val muted = st.hardwareMicMuted || st.softwareMicMuted
         val blocked = muted && st.errorSeverity == ErrorSeverity.NONE
         standbyPrimaryCard.isEnabled = !blocked
-        talk.isEnabled = !blocked
-        val action = when (st.errorSeverity) {
-            ErrorSeverity.AUTH_REQUIRED -> "再ペアリングを開始"
-            ErrorSeverity.NETWORK_WARNING -> "再接続"
-            else -> when {
-                !blocked -> "タップして話す"
-                st.softwareMicMuted && !st.hardwareMicMuted -> "マイクアイコンをタップでON"
-                else -> "本体上部のボタンでマイクをON"
-            }
+        // マイクがONの間は何も出さず、OFFのときだけ戻し方を添えて表示する。
+        val micText = when {
+            !muted -> ""
+            st.hardwareMicMuted -> "マイクOFF（本体上部のボタンでON）"
+            else -> "マイクOFF（タップでON）"
         }
-        if (talk.text != action) {
-            talk.text = action
-            val inset = if (blocked || st.errorSeverity != ErrorSeverity.NONE) 0 else 109
-            talk.setPadding(inset, 0, inset, 0)
-            talk.background = roundedBg(if (blocked) 0x20FFFFFF else mint, 37f)
-            talk.setTextColor(if (blocked) Color.WHITE else ink)
-            if (blocked || st.errorSeverity != ErrorSeverity.NONE) talk.setCompoundDrawables(null, null, null, null)
-            else talk.icon(R.drawable.ic_mic, 30, ink)
+        if (micState.text.toString() != micText) {
+            micState.text = micText
+            micState.contentDescription = micText
         }
-        if (micState.tag != muted) {
-            micState.tag = muted
-            micState.text = if (muted) "マイクOFF" else ""
-            micState.contentDescription = if (muted) "マイクOFF" else "マイクON"
-            micState.setTextColor(0xFFFF949A.toInt())
-            micState.icon(if (muted) R.drawable.ic_muted else R.drawable.ic_mic, 25,
-                if (muted) 0xFFFF949A.toInt() else mint)
-        }
-        if (standbyNightBtn.tag != st.nightDimEnabled) {
-            standbyNightBtn.tag = st.nightDimEnabled
-            standbyNightBtn.icon(if (st.nightDimEnabled) R.drawable.ic_sun else R.drawable.ic_moon, 26)
-            standbyNightBtn.contentDescription = if (st.nightDimEnabled) "通常の明るさ" else "夜間モード"
-        }
-        pinnedNoticeView.text = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else "" }
+        micState.visibility = if (muted) View.VISIBLE else View.GONE
+        // キャラの下の 1 行: お知らせ > 未接続時の状態 > 接続中は Muse の残り利用枠。
+        val notice = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else usageText(st) }
+        if (pinnedNoticeView.text.toString() != notice) pinnedNoticeView.text = notice
         val hasAvatar = st.errorSeverity == ErrorSeverity.NONE && st.avatarAssets.hasAnyMedia
         standbyPrimaryTitle.visibility = if (hasAvatar) View.GONE else View.VISIBLE
         if (hasAvatar) {
@@ -1201,51 +1165,18 @@ class MainActivity : Activity() {
         renderBoard(st)
     }
 
+    private fun usageText(st: EchoMuseUiState): String {
+        val usage = st.usage?.takeIf { st.usageOwnerKey == st.pairedOwnerKey } ?: return ""
+        val waiting = if (usage.isStale(System.currentTimeMillis())) "（更新待ち）" else ""
+        return "残り ${usage.remainingPercent}%$waiting"
+    }
+
     // ---- Standby board (weather / warnings) ----
 
     private fun renderBoard(st: EchoMuseUiState) {
         val board = st.board
         val enabled = st.boardEnabled && st.boardRegion != null
-        val heading = st.boardRegion?.heading ?: ""
-        if (::weeklyHeading.isInitialized && weeklyHeading.text.toString() != heading) {
-            weeklyHeading.text = heading
-        }
-        val precip = if (enabled) board.precipText else null
-        if (precip != lastPrecipText) {
-            lastPrecipText = precip
-            precipPanel.visibility = if (precip.isNullOrEmpty()) View.GONE else View.VISIBLE
-            if (!precip.isNullOrEmpty()) precipTextView.text = precip
-        }
-        val days: List<BoardDay> = if (enabled) board.weekly else emptyList()
-        val weeklyKey = days.joinToString("|") {
-            it.dateLabel + it.weekdayLabel + it.weatherCode + it.tempMax + "/" + it.tempMin
-        }
-        if (weeklyKey != lastWeeklyKey) {
-            lastWeeklyKey = weeklyKey
-            weeklyPanel.visibility = if (days.isEmpty()) View.GONE else View.VISIBLE
-            days.take(7).forEachIndexed { i, day ->
-                val col = weeklyColumns[i]
-                col.root.visibility = View.VISIBLE
-                col.date.text = day.dateLabel
-                col.weekday.text = day.weekdayLabel
-                col.weekday.setTextColor(
-                    when (day.weekdayLabel) {
-                        "日" -> 0xFFFF949A.toInt()
-                        "土" -> 0xFF8ECBFF.toInt()
-                        else -> Color.WHITE
-                    }
-                )
-                col.icon.kind = weatherKind(day.weatherCode)
-                col.temps.text = if (day.tempMax != null || day.tempMin != null) {
-                    "${day.tempMax?.toString() ?: "—"}°/${day.tempMin?.toString() ?: "—"}°"
-                } else {
-                    "—"
-                }
-            }
-            for (i in days.size until weeklyColumns.size) {
-                weeklyColumns[i].root.visibility = View.INVISIBLE
-            }
-        }
+        renderWeather(st)
         val warnText = if (enabled) board.warningText else null
         val signature = listOf(
             warnText, board.warningLevel, board.specialWarning,
@@ -1256,58 +1187,29 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun setPortraitBandOffset(bandVisible: Boolean) {
-        val lp = standbyPortrait.layoutParams as? FrameLayout.LayoutParams ?: return
-        val target = if (bandVisible) -2 else 24
-        if (lp.topMargin != target) {
-            lp.topMargin = target
-            standbyPortrait.layoutParams = lp
-        }
-    }
+    // 左の時計グループ（下端 406）もキャラ表示（下端 410）も情報帯（上端 444）に
+    // 届かないので、帯の表示に合わせた位置調整は不要。
 
-    // v8.3: the portrait shift alone left the weekly panel's temperature
-    // row dipping under the info band (temps bottom 452 vs band top 444).
-    // When the band is visible, also lift the weekly panel inside the
-    // portrait group by 16px (352 -> 336): temps bottom becomes 436,
-    // which stays above the band even at the burn-in drift's worst
-    // downward shift (+4). The avatar rim ends at 332 inside the group,
-    // so a 4px gap remains. No band -> 352, exactly the old layout.
-    private fun setWeeklyBandOffset(bandVisible: Boolean) {
-        if (!::weeklyPanel.isInitialized) return
-        val lp = weeklyPanel.layoutParams as? FrameLayout.LayoutParams ?: return
-        val target = if (bandVisible) 336 else 352
-        if (lp.topMargin != target) {
-            lp.topMargin = target
-            weeklyPanel.layoutParams = lp
-        }
-    }
-
-    // v8.4: the left group had no band offset, so the talk button's
-    // frame dipped under the info band (button bottom 446 vs band top
-    // 444, and 450 at the burn-in drift's worst downward shift +4).
-    // When the band is visible, lift the whole left group -- clock
-    // block and talk button -- by 10px (clock top 88 -> 78, talk top
-    // 372 -> 362): the button bottom becomes 436, which stays above
-    // the band even at the drift's worst (+4 -> 440 < 444). The
-    // group's internal spacing is untouched (precip panel bottom 356,
-    // talk top 362, the same 6px gap as without the band), and the
-    // walk swap only translates these views, so both the normal and
-    // swapped arrangements keep the same clearance. No band ->
-    // original margins, exactly the old layout.
-    private fun setLeftBandOffset(bandVisible: Boolean) {
-        if (!::clockGroup.isInitialized || !::talk.isInitialized) return
-        val clockLp = clockGroup.layoutParams as? FrameLayout.LayoutParams ?: return
-        val clockTarget = if (bandVisible) 78 else 88
-        if (clockLp.topMargin != clockTarget) {
-            clockLp.topMargin = clockTarget
-            clockGroup.layoutParams = clockLp
-        }
-        val talkLp = talk.layoutParams as? FrameLayout.LayoutParams ?: return
-        val talkTarget = if (bandVisible) 362 else 372
-        if (talkLp.topMargin != talkTarget) {
-            talkLp.topMargin = talkTarget
-            talk.layoutParams = talkLp
-        }
+    // 17時までは今日、17時からは明日の天気を出す。時刻で切り替わるので、
+    // 状態の更新時だけでなく時計の更新からも呼ぶ。
+    private fun renderWeather(st: EchoMuseUiState) {
+        if (!::weatherPanel.isInitialized) return
+        val days = if (st.boardEnabled && st.boardRegion != null) st.board.weekly else emptyList()
+        val now = LocalDateTime.now()
+        val showTomorrow = now.hour >= WEATHER_SWITCH_HOUR
+        val target = now.toLocalDate().plusDays(if (showTomorrow) 1L else 0L)
+        val day = days.firstOrNull { it.dateLabel == "${target.dayOfMonth}日" }
+        val key = if (day == null) "" else "$showTomorrow|${day.weatherCode}|${day.tempMax}|${day.tempMin}"
+        if (key == lastWeatherKey) return
+        lastWeatherKey = key
+        weatherPanel.visibility = if (day == null) View.GONE else View.VISIBLE
+        if (day == null) return
+        weatherTitle.text = if (showTomorrow) "明日の天気" else "今日の天気"
+        weatherIcon.kind = weatherKind(day.weatherCode)
+        weatherTemps.text = listOfNotNull(
+            day.tempMax?.let { "最高 $it°" },
+            day.tempMin?.let { "最低 $it°" },
+        ).joinToString("　")
     }
 
     private fun restartBand(
@@ -1322,17 +1224,11 @@ class MainActivity : Activity() {
         if (segments.isEmpty()) {
             infoBand.visibility = View.GONE
             infoBand.alpha = 1f
-            setPortraitBandOffset(false)
-            setWeeklyBandOffset(false)
-            setLeftBandOffset(false)
             return
         }
         infoBand.setBandStyle(level == BoardAlertLevel.WARNING)
         infoBand.alpha = 1f
         infoBand.visibility = View.VISIBLE
-        setPortraitBandOffset(true)
-        setWeeklyBandOffset(true)
-        setLeftBandOffset(true)
         bandJob = uiScope.launch {
             val t0 = SystemClock.uptimeMillis()
             suspend fun pause(ms: Long) {
@@ -1503,7 +1399,7 @@ class MainActivity : Activity() {
                 setupSecondaryBtn.visibility = View.GONE
 
                 setupHelpTitle.text = "使い方"
-                setupHelp.text = "・「Hey Muse」と話しかけるか、待機画面の「タップして話す」を押すとリアルタイム音声対話が始まります。\n" +
+                setupHelp.text = "・「Hey Muse」と話しかけるか、待機画面の「話す」を押すとリアルタイム音声対話が始まります。\n" +
                     "・「さようなら」と言うか右下の「終了」を押すと待機時計に戻ります。"
             }
         }
