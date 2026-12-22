@@ -12,6 +12,11 @@ internal class StandbyMotion(
     private val portrait: View,
     private val clock: View,
     private val icons: List<View>,
+    // 縦画面（スマホ）だけにある「話す」ボタン。横画面（Echo）のシンプル表示には無い。
+    private val talk: View? = null,
+    // 左右入れ替え時の移動量。レイアウトごとに違う。
+    private val portraitDx: Float = -480f,
+    private val clockDx: Float = 442f,
 ) {
     private var left = false
     private var held = false
@@ -67,8 +72,9 @@ internal class StandbyMotion(
             val hop = if (night) 0f else kotlin.math.sin(t * Math.PI * 6).toFloat() * lift
             lake.translationX = 55 - 110 * x
             shade.alpha = x
-            portrait.move(-484 * x, 48 * lift + 12 * hop, 1 - .49f * lift, 3 * hop)
-            clock.move(386 * x, -104 * lift, 1 - .48f * lift, -3 * hop)
+            portrait.move(portraitDx * x, 48 * lift + 12 * hop, 1 - .49f * lift, 3 * hop)
+            clock.move(clockDx * x, -104 * lift, 1 - .48f * lift, -3 * hop)
+            talk?.move(442 * x, 35 * lift, 1 - .4f * lift, 0f)
             order.forEachIndexed { i, icon ->
                 val u = ((t - .045f * i) / .91f).coerceIn(0f, 1f)
                 icon.move(442 * (if (left) u else 1 - u), -14 * lift + 5 * hop,

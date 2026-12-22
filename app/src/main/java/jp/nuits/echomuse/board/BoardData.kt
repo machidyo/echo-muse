@@ -66,6 +66,9 @@ data class ActiveWarnings(
 data class BoardSnapshot(
     val weekly: List<BoardDay> = emptyList(),
     val precipText: String? = null,
+    /** Current temperature (rounded) from the same Open-Meteo fetch
+     *  as the precipitation sentence; shares its freshness clock. */
+    val currentTempC: Int? = null,
     val warningText: String? = null,
     val warningLevel: BoardAlertLevel = BoardAlertLevel.NONE,
     val specialWarning: Boolean = false,
@@ -125,7 +128,7 @@ object BoardUrls {
 
     fun openMeteoUrl(lat: Double, lon: Double): String =
         "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
-            "&minutely_15=precipitation,weather_code&timezone=Asia%2FTokyo&forecast_days=2"
+            "&minutely_15=precipitation,weather_code&current=temperature_2m&timezone=Asia%2FTokyo&forecast_days=2"
 
     fun geocodeUrl(cityName: String): String =
         "https://geocoding-api.open-meteo.com/v1/search?name=" +
@@ -579,7 +582,7 @@ fun applyBoardStaleness(
     }
     var out = board
     if (hidWeekly) out = out.copy(weekly = emptyList())
-    if (hidPrecip) out = out.copy(precipText = null)
+    if (hidPrecip) out = out.copy(precipText = null, currentTempC = null)
     if (hidWarnings) {
         out = out.copy(
             warningText = null,
@@ -635,6 +638,27 @@ fun buildPrecipText(body: String, now: LocalDateTime): String? {
     } else {
         "約${minutes}分後に${word}が降り始めます"
     }
+}
+
+/** Coarse Japanese label for a JMA weather code, for text displays
+ *  (the icon kind drives it, so the wording stays consistent with
+ *  the weekly panel's icons). */
+fun weatherText(code: String): String = when (weatherKind(code)) {
+    WeatherKind.SUN -> "晴れ"
+    WeatherKind.SUN_CLOUD -> "晴れ時々くもり"
+    WeatherKind.CLOUD_SUN -> "くもり時々晴れ"
+    WeatherKind.CLOUD -> "くもり"
+    WeatherKind.RAIN -> "雨"
+    WeatherKind.SNOW -> "雪"
+    WeatherKind.MIXED -> "雨か雪"
+}
+
+/** Current temperature from an Open-Meteo response body, rounded. */
+fun parseCurrentTemp(body: String): Int? {
+    val current = JSONObject(body).optJSONObject("current") ?: return null
+    if (!current.has("temperature_2m")) return null
+    val v = current.optDouble("temperature_2m", Double.NaN)
+    return if (v.isNaN()) null else Math.round(v).toInt()
 }
 
 /** Prefecture-name comparison key: strips the administrative

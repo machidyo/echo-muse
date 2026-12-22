@@ -45,15 +45,25 @@ import kotlinx.coroutines.sync.withLock
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.board.ActiveWarnings
 import jp.nuits.echomuse.board.AreaMaster
+import jp.nuits.echomuse.board.BOARD_STALE_MS
 import jp.nuits.echomuse.board.BoardRegion
 import jp.nuits.echomuse.board.BoardSnapshot
 import jp.nuits.echomuse.board.BoardUrls
+import jp.nuits.echomuse.board.CalEvent
+import jp.nuits.echomuse.board.CalendarFetchStatus
+import jp.nuits.echomuse.board.IcsFeedPolicy
+import jp.nuits.echomuse.board.IcsUrlsValidation
+import jp.nuits.echomuse.board.checkIcsUrl
+import jp.nuits.echomuse.board.isPublicInetAddress
+import jp.nuits.echomuse.board.validateCalendarUrlsText
 import jp.nuits.echomuse.board.RegionOption
 import jp.nuits.echomuse.board.applyBoardStaleness
 import jp.nuits.echomuse.board.boardHttpGet
 import jp.nuits.echomuse.board.buildPrecipText
 import jp.nuits.echomuse.board.infoIntervalMs
 import jp.nuits.echomuse.board.parseActiveWarnings
+import jp.nuits.echomuse.board.parseCurrentTemp
+import jp.nuits.echomuse.board.parseIcsEvents
 import jp.nuits.echomuse.board.parseAreaMaster
 import jp.nuits.echomuse.board.parseForecastAreas
 import jp.nuits.echomuse.board.parseGeocode
@@ -88,11 +98,17 @@ import jp.nuits.echomuse.video.AndroidH264SurfaceDecoder
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.echomuse.wakeword.PreRollFrameBuffer
 import jp.nuits.echomuse.wakeword.WakeSensitivity
+import jp.nuits.echomuse.web.WebSetupCore
+import jp.nuits.echomuse.web.WebSetupPolicy
+import jp.nuits.echomuse.web.WebSetupServer
+import jp.nuits.echomuse.web.WebSetupSession
+import jp.nuits.echomuse.web.pickLanIpv4
 import jp.nuits.echomuse.wakeword.WakeWordDetector
 import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -161,6 +177,40 @@ data class EchoMuseUiState(
     val boardAreaOptions: List<RegionOption> = emptyList(),
     val boardCityOptions: List<RegionOption> = emptyList(),
     val board: BoardSnapshot = BoardSnapshot(),
+    /** True when at least one calendar ICS address is configured. */
+    val calendarIcsSet: Boolean = false,
+    /** Events parsed from the configured ICS feeds (display window:
+     *  today and tomorrow). Cleared when unconfigured, and when the
+     *  fetch state turns FAILED (never succeeded, or the last
+     *  success is over BOARD_STALE_MS old) so stale events are
+     *  never shown next to the 取得失敗 row. */
+    val calendarEvents: List<CalEvent> = emptyList(),
+    /** Fetch state of the calendar feeds; drives the card's
+     *  four-way display (hidden when NOT_CONFIGURED or PENDING,
+     *  取得失敗 when FAILED, 今日の予定無し or the events when OK).
+     *  PENDING lasts only until the first refresh after start or
+     *  a settings change resolves to OK or FAILED. */
+    val calendarFetchStatus: CalendarFetchStatus = CalendarFetchStatus.NOT_CONFIGURED,
+    /** Phone mode (set by MainActivity on portrait phones): the
+     *  foreground gate below applies and kiosk pinning is skipped. */
+    val phoneMode: Boolean = false,
+    /** Whether MainActivity is currently in the foreground. Only
+     *  gates wake-word detection in phone mode. */
+    val appForeground: Boolean = true,
+    /** Wake-word detection suspended via the adb admin broadcast
+     *  (ACTION_PAUSE_WAKE). In-memory only; not persisted. */
+    val wakeAdminSuspended: Boolean = false,
+    /** Web setup page session (see WebSetupServer): active only
+     *  while the settings screen's Web設定ページ is open. The PIN
+     *  is shown only on that screen — never on the standby — and
+     *  is never logged. */
+    val webSetupActive: Boolean = false,
+    val webSetupPin: String = "",
+    val webSetupUrl: String = "",
+    val webSetupRemainingSec: Int = 0,
+    /** Last web setup outcome for the settings row / setup screen
+     *  (保存されました etc.); empty while nothing has happened. */
+    val webSetupStatusText: String = "",
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
     val liveVideoActive: Boolean = false,
@@ -198,6 +248,8 @@ object EchoMuseRuntime {
     private var store: GadgetStateStore? = null
     private var bleServer: AndroidBlePairingServer? = null
     private var pairingCountdownJob: Job? = null
+    private var webSetupServer: WebSetupServer? = null
+    private var webSetupCountdownJob: Job? = null
     private data class OwnedControlSession(
         val ownerKey: String,
         val session: LinkSession,
@@ -215,6 +267,11 @@ object EchoMuseRuntime {
     private var diagWatchJob: Job? = null
     private var boardJob: Job? = null
     private var boardRefreshJob: Job? = null
+    private var calendarRefreshJob: Job? = null
+    @Volatile
+    private var calendarLastTryMs: Long = 0L
+    @Volatile
+    private var calendarLastOkMs: Long = 0L
 
     /** Warning result currently published on the board (mirrors the
      *  warning fields of the state snapshot) and the differing raw
@@ -353,6 +410,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     private const val KEY_BOARD_LAT = "board_lat"
     private const val KEY_BOARD_LON = "board_lon"
     private const val KEY_BOARD_GEO_CITY = "board_geo_city"
+    private const val KEY_CALENDAR_ICS_URLS = "calendar_ics_urls"
     private const val AREA_MASTER_FILE = "jma_area_master.json"
     private val SESSION_LIMIT_CHOICES_SEC = listOf(300, 600, 900, 1800, 3600)
 
@@ -389,8 +447,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 lon = p.getString(KEY_BOARD_LON, null)?.toDoubleOrNull() ?: 0.0,
             )
         }
+        val calendarSet = !p.getString(KEY_CALENDAR_ICS_URLS, null).isNullOrBlank()
         _state.update {
-            it.copy(sessionLimitSec = limit, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, boardRegion = region)
+            it.copy(sessionLimitSec = limit, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, boardRegion = region, calendarIcsSet = calendarSet,
+                calendarFetchStatus = if (calendarSet) CalendarFetchStatus.PENDING else CalendarFetchStatus.NOT_CONFIGURED)
         }
         diagLog(
             "Diag: Board region loaded: " + (region?.let {
@@ -569,6 +629,380 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     fun setWakeWordEnabled(enabled: Boolean) {
         _state.update { it.copy(wakeWordEnabled = enabled) }
         detectorResetRequested.set(true)
+    }
+
+    /** Phone mode is declared by MainActivity when it builds the
+     *  portrait (phone) layout. In phone mode the app never pins
+     *  itself (no kiosk) and wake-word detection runs only while the
+     *  activity is in the foreground, so using the phone normally —
+     *  or driving it over adb with the app backgrounded — is never
+     *  disturbed by a stray wake-up. On the Echo (landscape) the
+     *  activity is resident, so neither gate ever engages there. */
+    fun setPhoneMode(enabled: Boolean) {
+        if (_state.value.phoneMode == enabled) return
+        _state.update { it.copy(phoneMode = enabled) }
+        diagLog("Diag: phoneMode -> " + enabled)
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        if (_state.value.appForeground == foreground) return
+        _state.update { it.copy(appForeground = foreground) }
+        diagLog("Diag: appForeground -> " + foreground)
+    }
+
+    /** Suspends / resumes wake-word detection from the adb admin
+     *  broadcast (ACTION_PAUSE_WAKE / ACTION_RESUME_WAKE), e.g. while
+     *  the phone is being driven remotely. In-memory only. */
+    fun setWakeAdminSuspended(suspended: Boolean) {
+        if (_state.value.wakeAdminSuspended == suspended) return
+        _state.update { it.copy(wakeAdminSuspended = suspended) }
+        diagLog("Diag: wakeAdminSuspended -> " + suspended)
+    }
+
+    // ---- Calendar card (ICS feeds) ----
+
+    /** The configured ICS addresses (one per line in the settings
+     *  dialog). The addresses are secrets (anyone holding one can
+     *  read that calendar), so they live only in the on-device
+     *  preferences and are never logged. Stored values were
+     *  validated on the way in; they are re-checked here so an
+     *  entry written by an older version (e.g. an http:// address)
+     *  is dropped rather than fetched. */
+    fun calendarIcsUrls(): List<String> {
+        val raw = prefs()?.getString(KEY_CALENDAR_ICS_URLS, null) ?: return emptyList()
+        return raw.split('\n').map { it.trim() }
+            .filter { it.isNotEmpty() && checkIcsUrl(it) == null }
+    }
+
+    /** Raw multi-line text for the settings dialog's editor. */
+    fun calendarIcsUrlsText(): String =
+        prefs()?.getString(KEY_CALENDAR_ICS_URLS, "") ?: ""
+
+    /**
+     * Replaces the configured ICS addresses after validating the
+     * whole input against IcsFeedPolicy (count/size limits, https
+     * only, no embedded credentials, no non-public literal hosts).
+     * An invalid input is rejected as a whole — the stored
+     * addresses are left untouched and false is returned; nothing
+     * is ever truncated into compliance. An empty input is valid
+     * and clears the configuration. Both the settings dialog and
+     * the adb broadcast go through here, so the rules cannot drift.
+     */
+    fun setCalendarIcsUrls(raw: String): Boolean {
+        val urls = when (val v = validateCalendarUrlsText(raw)) {
+            is IcsUrlsValidation.Ok -> v.urls
+            is IcsUrlsValidation.Ng -> {
+                diagLog("Diag: Calendar ICS urls rejected: " + v.reason.name)
+                return false
+            }
+        }
+        prefs()?.edit()?.putString(KEY_CALENDAR_ICS_URLS, urls.joinToString("\n"))?.apply()
+        calendarLastOkMs = 0L
+        calendarLastTryMs = 0L
+        _state.update {
+            it.copy(
+                calendarIcsSet = urls.isNotEmpty(),
+                calendarEvents = emptyList(),
+                calendarFetchStatus = if (urls.isEmpty()) {
+                    CalendarFetchStatus.NOT_CONFIGURED
+                } else {
+                    CalendarFetchStatus.PENDING
+                },
+            )
+        }
+        diagLog("Diag: Calendar ICS urls -> " + urls.size + " feed(s)")
+        launchCalendarRefresh()
+        return true
+    }
+
+    private fun launchCalendarRefresh() {
+        calendarRefreshJob?.cancel()
+        calendarRefreshJob = scope.launch {
+            try {
+                refreshCalendar(force = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Calendar refresh failed", e)
+            }
+        }
+    }
+
+    // ---- Web setup page (ICS addresses over the LAN) ----
+
+    /**
+     * Starts the short-lived web setup page (see WebSetupServer):
+     * a fresh PIN and session are generated, the server listens
+     * on the LAN for at most WebSetupPolicy.SESSION_MS, and the
+     * state carries the PIN/URL/remaining seconds for the setup
+     * screen. The PIN is never written to the log. Saving through
+     * the page goes through setCalendarIcsUrls, so the IcsFeedPolicy
+     * validation applies exactly as for the dialog and adb paths.
+     */
+    fun startWebSetup() {
+        stopWebSetup()
+        val session = WebSetupSession.create(System.currentTimeMillis())
+        val url = "http://" + pickLanIpv4Address() + ":" + WebSetupPolicy.PORT + "/"
+        val core = WebSetupCore(
+            session = session,
+            nowMs = { System.currentTimeMillis() },
+            currentUrlsText = { calendarIcsUrlsText() },
+            saveUrls = { raw -> setCalendarIcsUrls(raw) },
+        )
+        val server = WebSetupServer(core) { reason -> onWebSetupClosed(reason) }
+        webSetupServer = server
+        _state.update {
+            it.copy(
+                webSetupActive = true,
+                webSetupPin = session.pin,
+                webSetupUrl = url,
+                webSetupRemainingSec = (WebSetupPolicy.SESSION_MS / 1000L).toInt(),
+                webSetupStatusText = "受付中",
+            )
+        }
+        server.start()
+        webSetupCountdownJob?.cancel()
+        webSetupCountdownJob = scope.launch {
+            var rem = (WebSetupPolicy.SESSION_MS / 1000L).toInt()
+            while (rem > 0 && isActive && _state.value.webSetupActive) {
+                delay(1000L)
+                rem -= 1
+                _state.update { s ->
+                    if (s.webSetupActive) s.copy(webSetupRemainingSec = rem) else s
+                }
+            }
+            if (rem <= 0 && _state.value.webSetupActive) stopWebSetup()
+        }
+        diagLog("Diag: WebSetup started (port " + WebSetupPolicy.PORT + ")")
+    }
+
+    /** Stops the web setup page now (screen closed, or the
+     *  countdown reached zero). The server thread's onClosed also
+     *  fires; both paths are idempotent. */
+    fun stopWebSetup() {
+        webSetupCountdownJob?.cancel()
+        val server = webSetupServer
+        webSetupServer = null
+        server?.stop()
+        _state.update {
+            if (it.webSetupActive) {
+                it.copy(
+                    webSetupActive = false,
+                    webSetupRemainingSec = 0,
+                    webSetupStatusText = "",
+                )
+            } else {
+                it
+            }
+        }
+    }
+
+    private fun onWebSetupClosed(reason: String) {
+        webSetupCountdownJob?.cancel()
+        webSetupServer = null
+        val text = when (reason) {
+            "saved" -> "保存されました"
+            "expired" -> "時間切れで終了しました"
+            "attempts" -> "PINの試行上限で終了しました"
+            "error" -> "開始できませんでした"
+            else -> null
+        }
+        _state.update {
+            it.copy(
+                webSetupActive = false,
+                webSetupRemainingSec = 0,
+                webSetupStatusText = text ?: it.webSetupStatusText,
+            )
+        }
+        diagLog("Diag: WebSetup closed: " + reason)
+    }
+
+    /** The device's LAN IPv4 address for the setup page URL:
+     *  wlan interfaces win; loopback and public addresses are
+     *  never used (see pickLanIpv4). */
+    private fun pickLanIpv4Address(): String {
+        val candidates = ArrayList<Pair<String, String>>()
+        try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                        addr.hostAddress?.let { candidates += iface.name to it }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WebSetup address enumeration failed", e)
+        }
+        return pickLanIpv4(candidates) ?: "127.0.0.1"
+    }
+
+    /**
+     * Fetches and re-parses the configured ICS feeds. Runs on the
+     * board loop's cadence (and on demand after a settings change).
+     * A successful fetch replaces the event list even when it is
+     * empty and marks the state OK. On failure the previous list
+     * and the OK state are kept only while the last success is
+     * within BOARD_STALE_MS; past that — or when no fetch has ever
+     * succeeded — the state becomes FAILED and the list is cleared,
+     * so the card shows 取得失敗 instead of stale events (unlike
+     * the weather board, whose fail-safe is to hide). With no feeds
+     * configured the state is NOT_CONFIGURED and nothing is fetched.
+     */
+    /**
+     * Fetches one ICS feed under the IcsFeedPolicy safety rules:
+     * the address is re-validated, the host's resolved addresses
+     * must all be public (a feed must never steer the fetch at the
+     * home LAN or the device itself), redirects are followed
+     * manually with the scheme and the resolved addresses
+     * re-checked at every hop, and the body is capped at
+     * IcsFeedPolicy.MAX_BODY_BYTES. Returns null on any failure.
+     * Kept separate from boardHttpGet: the weather board's public
+     * endpoints do not need this treatment, the user-supplied
+     * calendar addresses do.
+     */
+    private fun fetchIcsBody(initialUrl: String): String? {
+        var current = initialUrl
+        var redirects = 0
+        while (true) {
+            if (checkIcsUrl(current) != null) return null
+            val uri = try {
+                java.net.URI(current)
+            } catch (e: Exception) {
+                return null
+            }
+            val host = uri.host ?: return null
+            val addresses = try {
+                java.net.InetAddress.getAllByName(host)
+            } catch (e: Exception) {
+                return null
+            }
+            if (addresses.isEmpty() || addresses.any { !isPublicInetAddress(it) }) {
+                diagLog("Diag: Calendar fetch blocked: non-public resolution")
+                return null
+            }
+            val conn = try {
+                (java.net.URL(current).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = IcsFeedPolicy.CONNECT_TIMEOUT_MS
+                    readTimeout = IcsFeedPolicy.READ_TIMEOUT_MS
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", BoardUrls.BOARD_UA)
+                }
+            } catch (e: Exception) {
+                return null
+            }
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location") ?: return null
+                    redirects++
+                    if (redirects > IcsFeedPolicy.MAX_REDIRECTS) {
+                        diagLog("Diag: Calendar fetch failed: too many redirects")
+                        return null
+                    }
+                    current = try {
+                        uri.resolve(location).toString()
+                    } catch (e: Exception) {
+                        return null
+                    }
+                    continue
+                }
+                if (code != 200) return null
+                return conn.inputStream.use { input ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(8192)
+                    var total = 0
+                    var overflow = false
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        total += n
+                        if (total > IcsFeedPolicy.MAX_BODY_BYTES) {
+                            overflow = true
+                            break
+                        }
+                        buf.write(chunk, 0, n)
+                    }
+                    if (overflow) null else String(buf.toByteArray(), Charsets.UTF_8)
+                }
+            } catch (e: Exception) {
+                return null
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    private fun refreshCalendar(force: Boolean = false) {
+        val urls = calendarIcsUrls()
+        if (urls.isEmpty()) {
+            if (_state.value.calendarEvents.isNotEmpty() || _state.value.calendarIcsSet ||
+                _state.value.calendarFetchStatus != CalendarFetchStatus.NOT_CONFIGURED
+            ) {
+                _state.update {
+                    it.copy(
+                        calendarEvents = emptyList(),
+                        calendarIcsSet = false,
+                        calendarFetchStatus = CalendarFetchStatus.NOT_CONFIGURED,
+                    )
+                }
+            }
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        if (!force && nowMs - calendarLastTryMs < 10 * 60_000L) return
+        calendarLastTryMs = nowMs
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val windowStart = today.minusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val windowEnd = today.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()
+        val merged = ArrayList<CalEvent>()
+        var anyOk = false
+        for (url in urls) {
+            val body = fetchIcsBody(url) ?: continue
+            if (!body.contains("BEGIN:VCALENDAR")) {
+                // Not an ICS payload (an error page, a login wall,
+                // ...): counts as a failed fetch for this feed.
+                diagLog("Diag: Calendar fetch failed: not an ICS body")
+                continue
+            }
+            try {
+                merged += parseIcsEvents(body, windowStart, windowEnd, zone)
+                anyOk = true
+            } catch (e: Exception) {
+                Log.w(TAG, "Calendar ICS parse failed", e)
+            }
+        }
+        if (anyOk) {
+            calendarLastOkMs = nowMs
+            val sorted = merged.sortedWith(compareBy({ it.startMs }, { it.summary }))
+            if (sorted != _state.value.calendarEvents ||
+                _state.value.calendarFetchStatus != CalendarFetchStatus.OK
+            ) {
+                _state.update {
+                    it.copy(calendarEvents = sorted, calendarFetchStatus = CalendarFetchStatus.OK)
+                }
+            }
+            diagLog("Diag: Calendar updated events=" + sorted.size)
+        } else if (calendarLastOkMs == 0L ||
+            nowMs - calendarLastOkMs > BOARD_STALE_MS
+        ) {
+            if (_state.value.calendarEvents.isNotEmpty() ||
+                _state.value.calendarFetchStatus != CalendarFetchStatus.FAILED
+            ) {
+                _state.update {
+                    it.copy(
+                        calendarEvents = emptyList(),
+                        calendarFetchStatus = CalendarFetchStatus.FAILED,
+                    )
+                }
+            }
+            diagLog("Diag: Calendar fetch failed: card shows failure")
+        }
     }
 
     fun setWakeSensitivity(next: WakeSensitivity) {
@@ -1802,6 +2236,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 } catch (e: Exception) {
                     Log.w(TAG, "Board refresh failed", e)
                 }
+                try {
+                    refreshCalendar()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Calendar refresh failed", e)
+                }
                 delay(cycleMs)
             }
         }
@@ -2051,6 +2492,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             )
             if (meteoBody != null && regionStillCurrent(region)) {
                 try {
+                    val tempC = try {
+                        parseCurrentTemp(meteoBody)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (tempC != null && tempC != _state.value.board.currentTempC) {
+                        _state.update {
+                            it.copy(board = it.board.copy(currentTempC = tempC))
+                        }
+                    }
                     val text = buildPrecipText(meteoBody, LocalDateTime.now())
                     if (text != null) {
                         // The fetch succeeded: advance the freshness
@@ -2800,9 +3251,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                         val inCooldown = nowElapsed < _state.value.postHangupGuardUntilElapsedMs
                         val curState = _state.value
+                        // Phone mode only: detection pauses while the
+                        // activity is not in the foreground (the user
+                        // is operating the phone, or it is being
+                        // driven over adb with the app backgrounded).
+                        val fgGateOk = !curState.phoneMode || curState.appForeground
                         val shouldDetect = !callActive &&
                             !inCooldown &&
                             curState.wakeWordEnabled &&
+                            !curState.wakeAdminSuspended &&
+                            fgGateOk &&
                             !curState.softwareMicMuted &&
                             curState.isPaired &&
                             curState.effectiveStage == ScreenStage.STANDBY &&
@@ -2840,6 +3298,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                         " callActive=" + callActive +
                                         " inCooldown=" + inCooldown +
                                         " wakeWordEnabled=" + curState.wakeWordEnabled +
+                                        " adminSuspended=" + curState.wakeAdminSuspended +
+                                        " fgGateOk=" + fgGateOk +
                                         " softwareMicMuted=" + curState.softwareMicMuted +
                                         " isPaired=" + curState.isPaired +
                                         " stage=" + curState.effectiveStage +
@@ -2956,6 +3416,10 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
         const val ACTION_HANGUP = "jp.nuits.echomuse.ACTION_HANGUP"
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
+        const val ACTION_PAUSE_WAKE = "jp.nuits.echomuse.ACTION_PAUSE_WAKE"
+        const val ACTION_RESUME_WAKE = "jp.nuits.echomuse.ACTION_RESUME_WAKE"
+        const val ACTION_SET_CALENDAR_URLS = "jp.nuits.echomuse.ACTION_SET_CALENDAR_URLS"
+        const val ACTION_CLEAR_CALENDAR_URLS = "jp.nuits.echomuse.ACTION_CLEAR_CALENDAR_URLS"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -2998,6 +3462,40 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 EchoMuseRuntime.setWakeWordEnabled(next)
                 resultCode = 0
                 resultData = "OK: wakeWordEnabled=$next"
+            }
+            ACTION_PAUSE_WAKE -> {
+                EchoMuseRuntime.setWakeAdminSuspended(true)
+                resultCode = 0
+                resultData = "OK: wakeAdminSuspended=true"
+            }
+            ACTION_RESUME_WAKE -> {
+                EchoMuseRuntime.setWakeAdminSuspended(false)
+                resultCode = 0
+                resultData = "OK: wakeAdminSuspended=false"
+            }
+            ACTION_SET_CALENDAR_URLS -> {
+                // Sets the standby calendar card's ICS addresses
+                // (extra "urls": one address per line), saved to the
+                // same preferences entry as the settings dialog and
+                // fetched immediately. The addresses are secrets —
+                // anyone holding one can read that calendar — so,
+                // exactly like the SDK token, the values are never
+                // logged and never echoed back; only the count is.
+                val raw = intent.getStringExtra("urls") ?: ""
+                val accepted = EchoMuseRuntime.setCalendarIcsUrls(raw)
+                val n = EchoMuseRuntime.calendarIcsUrls().size
+                resultCode = if (accepted && n > 0) 0 else 1
+                resultData = if (accepted && n > 0) {
+                    "OK: $n calendar feed(s) set"
+                } else {
+                    "ERROR: ICS addresses rejected"
+                }
+            }
+            ACTION_CLEAR_CALENDAR_URLS -> {
+                // Back to unconfigured: the calendar card hides.
+                EchoMuseRuntime.setCalendarIcsUrls("")
+                resultCode = 0
+                resultData = "OK: calendar feeds cleared"
             }
             "jp.nuits.echomuse.ACTION_PREVIEW_UI" -> {
                 val mode = intent.getStringExtra("mode") ?: "reset"
