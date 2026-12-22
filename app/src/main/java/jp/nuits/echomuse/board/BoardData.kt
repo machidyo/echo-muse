@@ -242,6 +242,9 @@ fun parseWeeklyForecast(body: String, today: LocalDate, region: BoardRegion): Li
     // (index 0) overrides it for the days both cover.
     for (entryIdx in root.length() - 1 downTo 0) {
         val entry = root.getJSONObject(entryIdx)
+        val reportAt = runCatching {
+            java.time.OffsetDateTime.parse(entry.optString("reportDatetime"))
+        }.getOrNull()
         val series = entry.getJSONArray("timeSeries")
         for (s in 0 until series.length()) {
             val ts = series.getJSONObject(s)
@@ -280,7 +283,13 @@ fun parseWeeklyForecast(body: String, today: LocalDate, region: BoardRegion): Li
                             val value = temps.getString(i).toIntOrNull() ?: continue
                             when (define.substring(11, 13)) {
                                 "09" -> tempMax[dates[i]] = value
-                                "00" -> tempMin[dates[i]] = value
+                                "00" -> {
+                                    // 発表時刻より前の 00:00（5時・11時発表の当日分）は最低気温の予報ではなく、
+                                    // 最高気温と同じ値が入っているだけ（気象庁のサイトでは「-」表示）なので使わない。
+                                    val definedAt = runCatching { java.time.OffsetDateTime.parse(define) }.getOrNull()
+                                    val alreadyPast = reportAt != null && definedAt != null && definedAt.isBefore(reportAt)
+                                    if (!alreadyPast) tempMin[dates[i]] = value
+                                }
                             }
                         }
                     }

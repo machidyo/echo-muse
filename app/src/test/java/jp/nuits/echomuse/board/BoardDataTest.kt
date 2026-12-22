@@ -65,6 +65,27 @@ class BoardDataTest {
         assertEquals(5, days[6].tempMin)
     }
 
+    // 5時発表の実データの形: 当日の 00:00 には最高気温と同じ値が入っているだけで、
+    // 最低気温の予報ではない。
+    @Test
+    fun todaysMinimumIsNotTakenFromAnAlreadyPastSlot() {
+        val json = """
+        [
+          {"reportDatetime":"2026-12-23T05:00:00+09:00","timeSeries":[
+            {"timeDefines":["2026-12-23T05:00:00+09:00","2026-12-24T00:00:00+09:00"],
+             "areas":[{"area":{"name":"東京地方","code":"130010"},"weatherCodes":["100","200"]}]},
+            {"timeDefines":["2026-12-23T09:00:00+09:00","2026-12-23T00:00:00+09:00","2026-12-24T00:00:00+09:00","2026-12-24T09:00:00+09:00"],
+             "areas":[{"area":{"name":"東京","code":"44132"},"temps":["13","13","6","16"]}]}
+          ]}
+        ]
+        """.trimIndent()
+        val days = parseWeeklyForecast(json, LocalDate.of(2026, 12, 23), tokyo)
+        assertEquals(13, days[0].tempMax)
+        assertNull(days[0].tempMin)
+        assertEquals(16, days[1].tempMax)
+        assertEquals(6, days[1].tempMin)
+    }
+
     @Test
     fun tempPointAndAreasComeFromTheFeed() {
         assertEquals(RegionOption("44132", "東京"), parseTempPoint(forecastJson))
